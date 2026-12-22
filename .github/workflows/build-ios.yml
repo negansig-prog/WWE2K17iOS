@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       iso_url:
-        description: 'Direct download URL of WWE 2K17.iso (must be publicly fetchable, e.g. a release asset)'
-        required: true
+        description: 'Optional: direct download URL of WWE 2K17.iso. Leave empty to build from the pre-staged local/input/default.xex (no ISO needed).'
+        required: false
         type: string
       iso_sha256:
         description: 'Optional SHA-256 of the ISO for integrity checking'
@@ -26,6 +26,7 @@ jobs:
         run: brew install cmake ninja python@3.12
 
       - name: Download and verify ISO
+        if: ${{ inputs.iso_url != '' }}
         env:
           ISO_URL: ${{ inputs.iso_url }}
           ISO_SHA256: ${{ inputs.iso_sha256 }}
@@ -38,6 +39,43 @@ jobs:
 
       - name: Stage game (disc verification + XEX staging)
         run: python3 stage.py disc
+
+      - name: Stage game from pre-staged XEX (no ISO)
+        if: ${{ inputs.iso_url == '' }}
+        run: |
+          # The committed local/input/default.xex is the verified WWE 2K17 executable
+          # (SHA-256 checked against disc-manifest.json by stage.py when built from a disc).
+          test -f local/input/default.xex || { echo "missing local/input/default.xex"; exit 1; }
+          python3 - <<'EOF'
+          import hashlib, json, pathlib
+          root = pathlib.Path('.')
+          xex = (root / 'local/input/default.xex').read_bytes()
+          manifest = json.loads((root / 'disc-manifest.json').read_text())
+          expected = manifest['discs']['1']['executables']['default.xex']
+          actual = hashlib.sha256(xex).hexdigest()
+          assert actual == expected, f'default.xex mismatch: {actual} != {expected}'
+          print('pre-staged default.xex verified:', actual)
+          EOF
+          # Reuse stage.py's staging logic minus the disc read:
+          python3 - <<'EOF'
+          import pathlib, shutil
+          root = pathlib.Path('.')
+          work = root / 'local'
+          (work / 'input').mkdir(parents=True, exist_ok=True)
+          shutil.copy2(root / 'local/input/default.xex', work / 'input/default.xex')
+          for p in [
+              ('templates/codegen/register_cpp.inja', 'templates/codegen/register_cpp.inja'),
+              ('mac-app/CMakeLists.txt', 'CMakeLists.txt'),
+              ('mac-app/main.cpp', 'src/main.cpp'),
+              ('mac-app/input_script.cpp', 'src/input_script.cpp'),
+              ('game_fixes.cpp', 'src/game_fixes.cpp'),
+              ('renderer_options.h', 'src/renderer_options.h'),
+          ]:
+              dst = work / p[1]
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(root / p[0], dst)
+          print('staged ReXGlue inputs in local/')
+          EOF
 
       - name: Download ReXGlue 0.13.1 macOS SDK
         run: |
