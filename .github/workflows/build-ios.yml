@@ -14,7 +14,9 @@ on:
 
 jobs:
   build-ios:
-    runs-on: macos-latest
+    # macos-latest currently resolves to the capacity-constrained arm64 pool;
+    # pin explicitly so re-runs land on a stable image.
+    runs-on: macos-15
     timeout-minutes: 300
     env:
       DEPOT_TOOLS_WIN_TOOLCHAIN: '0'
