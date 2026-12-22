@@ -1,0 +1,137 @@
+name: Build WWE2K17 iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      iso_url:
+        description: 'Direct download URL of WWE 2K17.iso (must be publicly fetchable, e.g. a release asset)'
+        required: true
+        type: string
+      iso_sha256:
+        description: 'Optional SHA-256 of the ISO for integrity checking'
+        required: false
+        type: string
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    timeout-minutes: 300
+    env:
+      DEPOT_TOOLS_WIN_TOOLCHAIN: '0'
+    steps:
+      - name: Checkout port repo
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: brew install cmake ninja python@3.12
+
+      - name: Download and verify ISO
+        env:
+          ISO_URL: ${{ inputs.iso_url }}
+          ISO_SHA256: ${{ inputs.iso_sha256 }}
+        run: |
+          mkdir -p disc
+          curl -L --retry 3 -o disc/WWE2K17.iso "$ISO_URL"
+          if [ -n "$ISO_SHA256" ]; then
+            echo "$ISO_SHA256  disc/WWE2K17.iso" | sha256sum -c -
+          fi
+
+      - name: Stage game (disc verification + XEX staging)
+        run: python3 stage.py disc
+
+      - name: Download ReXGlue 0.13.1 macOS SDK
+        run: |
+          curl -L --retry 3 -o rexglue-sdk.zip \
+            https://github.com/rexglue/rexglue-sdk/releases/download/v0.13.1/rexglue-sdk-macos-arm64-0.13.1.zip
+          mkdir -p local/sdk
+          unzip -q rexglue-sdk.zip -d local/sdk
+          # locate the extracted SDK root (the folder containing bin/rexglue)
+          REXGLUE_BIN=$(find local/sdk -name rexglue -type f | head -1)
+          echo "REXGLUE_SDK=$(dirname $(dirname $REXGLUE_BIN))" >> $GITHUB_ENV
+          chmod +x "$REXGLUE_BIN"
+          "$REXGLUE_BIN" --help || true
+
+      - name: Download MoltenVK 1.4.2 iOS release
+        run: |
+          curl -L --retry 3 -o moltenvk.zip \
+            https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-v1.4.2-ios.zip
+          mkdir -p local/moltenvk
+          unzip -q moltenvk.zip -d local/moltenvk
+          MOLTENVK_IOS=$(find local/moltenvk -path '*ios-arm64/libMoltenVK.a' | head -1)
+          echo "MOLTENVK_IOS=$PWD/$MOLTENVK_IOS" >> $GITHUB_ENV
+          test -f "$MOLTENVK_IOS"
+
+      - name: Codegen (XEX -> 594 C++ files)
+        run: |
+          cd local
+          "$REXGLUE_SDK/bin/rexglue" codegen wwe2k17_manifest.toml
+          test -f generated/default/sources.cmake
+
+      - name: Clone and patch ReXGlue runtime source
+        run: |
+          git clone --branch v0.13.1 --recurse-submodules \
+            https://github.com/rexglue/rexglue-sdk.git local/rexglue-source
+          for patch in runtime-patches/*.patch; do
+            echo "applying $patch"
+            git -C local/rexglue-source apply "$PWD/$patch" || exit 1
+          done
+
+      - name: Build iOS runtime
+        run: |
+          ios_sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          cmake -S local/rexglue-source -B local/rexglue-source/out/build/ios-arm64 -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_MACOSX_BUNDLE=OFF \
+            -DCMAKE_BUILD_TYPE=Release -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_TRACY=OFF \
+            -DIconv_IS_BUILT_IN=OFF -DIconv_LIBRARY="$ios_sdk/usr/lib/libiconv.tbd" \
+            -DREXGLUE_IOS_MOLTENVK_LIBRARY="$MOLTENVK_IOS"
+          cmake --build local/rexglue-source/out/build/ios-arm64 --parallel 8 --target \
+            rexapp rexxam rexxbdm rexfilesystem rexapu rexhid rexui rexgpu-xenos-vulkan \
+            rexapu-sdl3 rexhid-sdl3 rexui-sdl3
+          ls local/rexglue-source/out/ios-arm64
+
+      - name: Clone XeniOS at pinned commit and build for iOS
+        run: |
+          git clone https://github.com/xenios-jp/XeniOS.git local/xenos-source
+          git -C local/xenos-source checkout 0761cac
+          git -C local/xenos-source submodule update --init --recursive
+          cmake -S local/xenos-source -B local/xenos-build -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_BUILD_TYPE=Release
+          cmake --build local/xenos-build --parallel 8
+          ls local/xenos-build/obj/iOS
+
+      - name: Build Metal driver (librexgpu-xenos-metal.dylib)
+        env:
+          XENIOS_SOURCE: ${{ github.workspace }}/local/xenos-source
+          XENIOS_BUILD: ${{ github.workspace }}/local/xenos-build
+        run: |
+          REXGLUE_SDK="$REXGLUE_SDK" metal-driver/build-ios.sh
+          test -f local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
+
+      - name: Build iOS app bundle
+        run: |
+          cmake -S ios-app -B local/build-ios -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_BUILD_TYPE=Release -DREXGLUE_RECOMP_OPTIMIZATION=O1 \
+            -DREXGLUE_SDK="$REXGLUE_SDK" -DREXGLUE_IOS_SOURCE="$PWD/local/rexglue-source" \
+            -DWWE2K17_METAL_DRIVER="$PWD/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib"
+          cmake --build local/build-ios --parallel 8
+          ls -la local/build-ios/wwe2k17.app
+
+      - name: Package unsigned IPA
+        run: |
+          cd local/build-ios
+          mkdir -p Payload
+          cp -R wwe2k17.app Payload/
+          zip -qry WWE2K17-unsigned.ipa Payload
+          ls -la WWE2K17-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WWE2K17-unsigned-ipa
+          path: local/build-ios/WWE2K17-unsigned.ipa
+          if-no-files-found: error
